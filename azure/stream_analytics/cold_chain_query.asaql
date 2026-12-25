@@ -1,0 +1,89 @@
+-- Azure Stream Analytics query: cold-chain temperature monitoring
+-- Input : EventHubInput   (Event Hubs: cold-chain-events, JSON events)
+-- Outputs: GoldOutput     (ADLS Gen2 container "gold", 5-min aggregates)
+--          AlertOutput    (Azure SQL table dbo.temperature_alerts)
+--
+-- Job settings that must match this query (set in Bicep / portal):
+--   * Events out of order policy : Adjust, max delay 300 seconds
+--   * Late arrival max delay     : 300 seconds
+-- Together these give the same 5-minute watermark as the local simulation:
+-- events up to 5 minutes late are still processed in event time, anything
+-- later is dropped instead of corrupting a closed window.
+
+WITH Parsed AS
+(
+    SELECT
+        event_id,
+        device_id,
+        truck_id,
+        -- TIMESTAMP BY makes event_time (sensor clock) the stream clock,
+        -- not arrival time. This is the heart of event-time processing.
+        CAST(event_time AS datetime) AS event_time,
+        CAST(temperature_c AS float) AS temperature_c,
+        CAST(humidity_pct AS float) AS humidity_pct,
+        CAST(battery_pct AS float) AS battery_pct,
+        CASE
+            WHEN CAST(temperature_c AS float) < 2.0
+              OR CAST(temperature_c AS float) > 8.0 THEN 1
+            ELSE 0
+        END AS is_breach
+    FROM EventHubInput TIMESTAMP BY event_time
+    WHERE
+        -- Basic schema / sanity enforcement; malformed readings are
+        -- filtered here (route them to a quarantine output in production
+        -- by adding a second SELECT with the inverse predicate).
+        temperature_c IS NOT NULL
+        AND CAST(temperature_c AS float) BETWEEN -30.0 AND 40.0
+        AND CAST(humidity_pct AS float) BETWEEN 0.0 AND 100.0
+),
+
+-- Sustained-breach detection: alert only when the current reading AND the
+-- previous two readings for the same truck are all out of range, and the
+-- reading before those was in range (so one alert per episode, exactly
+-- like the local simulation). LAG with LIMIT DURATION looks back over a
+-- bounded time window per truck.
+WithHistory AS
+(
+    SELECT
+        *,
+        LAG(is_breach, 1) OVER (PARTITION BY truck_id
+            LIMIT DURATION(minute, 10)) AS prev1_breach,
+        LAG(is_breach, 2) OVER (PARTITION BY truck_id
+            LIMIT DURATION(minute, 10)) AS prev2_breach,
+        LAG(is_breach, 3) OVER (PARTITION BY truck_id
+            LIMIT DURATION(minute, 10)) AS prev3_breach,
+        LAG(event_time, 2) OVER (PARTITION BY truck_id
+            LIMIT DURATION(minute, 10)) AS episode_start
+    FROM Parsed
+)
+
+-- Output 1: one alert row per sustained-breach episode -> Azure SQL
+SELECT
+    CONCAT('BREACH-', truck_id, '-',
+           FORMAT(episode_start, 'yyyyMMddHHmm')) AS alert_id,
+    'temperature_breach' AS alert_type,
+    truck_id,
+    episode_start,
+    event_time AS detected_at,
+    temperature_c AS latest_temperature_c
+INTO AlertOutput
+FROM WithHistory
+WHERE is_breach = 1
+  AND prev1_breach = 1
+  AND prev2_breach = 1
+  AND (prev3_breach = 0 OR prev3_breach IS NULL);
+
+-- Output 2: 5-minute tumbling-window aggregates per truck -> ADLS Gen2 gold
+SELECT
+    truck_id,
+    System.Timestamp() AS window_end,
+    DATEADD(minute, -5, System.Timestamp()) AS window_start,
+    COUNT(*) AS reading_count,
+    AVG(temperature_c) AS avg_temperature_c,
+    MIN(temperature_c) AS min_temperature_c,
+    MAX(temperature_c) AS max_temperature_c,
+    SUM(is_breach) AS breach_reading_count,
+    100.0 * (COUNT(*) - SUM(is_breach)) / COUNT(*) AS compliance_pct
+INTO GoldOutput
+FROM Parsed
+GROUP BY truck_id, TumblingWindow(minute, 5);

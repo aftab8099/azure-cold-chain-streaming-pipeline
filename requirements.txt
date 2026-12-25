@@ -1,0 +1,5 @@
+# Local simulation uses only the Python standard library.
+# pytest is needed only to run the test suite.
+pytest>=7.0
+# Optional, only for sending simulator events to a real Event Hub:
+# azure-eventhub>=5.11
